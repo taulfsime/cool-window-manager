@@ -437,12 +437,16 @@ Background process that listens for hotkeys and app launches.
 | `mod.rs` | `start_daemon()`, `stop_daemon()`, `daemon_status()`, action execution, modifier/key parsing, IPC request handling |
 | `hotkeys.rs` | `record_shortcut()`, `listen_for_hotkeys()` using CGEventTap |
 | `ipc.rs` | PID file management, Unix socket IPC (`IpcRequest`, `IpcResponse`, `send_request()`, `send_command()`) |
-| `launchd.rs` | `install_launchd()`, `uninstall_launchd()` for auto-start |
+| `launchd.rs` | `install()`, `uninstall()`, plist generation for auto-start (KeepAlive on failure, stdout/stderr to `~/.cwm/daemon.log`, optional `--config`) |
 | `app_watcher.rs` | `AppWatcher` struct, NSWorkspace notification observer |
 | `display_watcher.rs` | `start_watching()`, `stop_watching()`, CoreGraphics display reconfiguration callbacks |
 | `events.rs` | `Event` enum, `EventBus` for pub/sub, `Subscriber` management, event filtering |
 
 The daemon uses:
+- `start_foreground(log, config_path)` → `run_daemon()`; pid file, socket, watchers and history are cleaned up on every exit path, including failed starts
+- waits (polling `AXIsProcessTrusted`) for Accessibility permission instead of exiting when it is missing
+- honors the `--config` override (`ExecutionContext::config_path`); `daemon start` and `daemon install` forward it to the spawned process / launchd plist
+- when launched by launchd (`XPC_SERVICE_NAME == com.cwm.daemon`) and another instance is already running, exits 0 so launchd doesn't respawn it
 - PID file at `/tmp/cwm.pid` for single-instance enforcement
 - Unix socket at `~/.cwm/cwm.sock` for IPC
 - Signal handlers (SIGTERM, SIGINT) for graceful shutdown
@@ -1117,6 +1121,8 @@ The daemon logs to stdout with timestamps using `chrono`. Log format:
 ```
 
 No log levels or external logging framework; simple `println!` with timestamp prefix.
+
+With `--log <path>` the daemon appends to that file instead. When run from the launchd login item, stdout/stderr are redirected to `~/.cwm/daemon.log` (or the `--log` path given to `daemon install`), so startup errors are always captured.
 
 ---
 
