@@ -177,6 +177,27 @@ fn wait_for_accessibility() -> bool {
     false
 }
 
+/// how often the background thread checks whether history needs flushing;
+/// the actual debounce is `settings.history.flush_delay_ms`
+const HISTORY_FLUSH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// persist history once changes have settled, so a crash doesn't lose it
+/// (the final flush on shutdown happens in start_foreground)
+fn start_history_flusher() {
+    std::thread::spawn(|| {
+        while !DAEMON_SHOULD_STOP.load(Ordering::SeqCst) {
+            std::thread::sleep(HISTORY_FLUSH_POLL_INTERVAL);
+            if let Ok(guard) = HISTORY_MANAGER.lock() {
+                if let Some(ref manager) = *guard {
+                    if let Err(e) = manager.maybe_flush() {
+                        log_err(&format!("Failed to flush history: {}", e));
+                    }
+                }
+            }
+        }
+    });
+}
+
 const PERMISSION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn run_daemon(config_path: Option<&Path>) -> Result<()> {
@@ -198,6 +219,7 @@ fn run_daemon(config_path: Option<&Path>) -> Result<()> {
                 if let Ok(mut guard) = HISTORY_MANAGER.lock() {
                     *guard = Some(manager);
                 }
+                start_history_flusher();
                 log("History manager initialized");
             }
             Err(e) => {
