@@ -624,7 +624,27 @@ cwm daemon uninstall            # remove from login items
 
 Options for `install`:
 - `--bin <PATH>` - Path to cwm binary (defaults to current executable)
-- `--log <PATH>` - Log file path for the daemon
+- `--log <PATH>` - Log file path for the daemon (defaults to `~/.cwm/daemon.log`)
+- `--config <PATH>` (global flag) - Config file the daemon should use; stored in the login item
+
+The login item (`~/Library/LaunchAgents/com.cwm.daemon.plist`) starts the daemon at login, restarts it if it crashes or fails to start (at most every 30 seconds), and leaves it stopped after a clean `cwm daemon stop`. Output goes to `~/.cwm/daemon.log` unless `--log` is given.
+
+`cwm daemon start` also honors `--config`, passing it on to the background process.
+
+#### Permissions and auto-start
+
+The daemon needs **Accessibility** permission for the exact binary it runs. macOS ties the permission to that build, so it is lost whenever the binary is rebuilt or replaced (e.g. after `cwm update`). If the permission is missing at startup, the daemon logs which binary needs it, shows the system prompt, and waits until it is granted instead of exiting.
+
+To run cwm at login:
+
+```bash
+cwm install                       # install a stable copy (e.g. ~/.local/bin/cwm)
+~/.local/bin/cwm daemon install   # point the login item at that copy
+# then add ~/.local/bin/cwm under System Settings > Privacy & Security > Accessibility
+tail -f ~/.cwm/daemon.log         # check startup
+```
+
+Avoid installing the login item from a `target/debug` or `target/release` build: every rebuild revokes the permission.
 
 #### IPC Socket
 

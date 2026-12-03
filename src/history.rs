@@ -47,6 +47,7 @@ pub struct History {
 
 impl History {
     /// create new empty history
+    #[cfg(test)]
     pub fn new(limit: usize, path: PathBuf) -> Self {
         Self {
             data: HistoryData::default(),
@@ -146,28 +147,21 @@ impl History {
     }
 
     /// check if history has been modified since last save
+    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
 
     /// get undo stack length
+    #[cfg(test)]
     pub fn undo_len(&self) -> usize {
         self.data.undo.len()
     }
 
     /// get redo stack length
+    #[cfg(test)]
     pub fn redo_len(&self) -> usize {
         self.data.redo.len()
-    }
-
-    /// get reference to undo stack for listing
-    pub fn undo_stack(&self) -> &[HistoryEntry] {
-        &self.data.undo
-    }
-
-    /// get reference to redo stack for listing
-    pub fn redo_stack(&self) -> &[HistoryEntry] {
-        &self.data.redo
     }
 }
 
@@ -260,15 +254,6 @@ impl HistoryManager {
         Ok(())
     }
 
-    /// get stack lengths
-    pub fn stack_lengths(&self) -> Result<(usize, usize)> {
-        let history = self
-            .history
-            .lock()
-            .map_err(|e| anyhow!("lock error: {}", e))?;
-        Ok((history.undo_len(), history.redo_len()))
-    }
-
     /// get history data for listing
     pub fn get_data(&self) -> Result<HistoryData> {
         let history = self
@@ -284,22 +269,28 @@ impl HistoryManager {
         *last_mod = Some(Instant::now());
     }
 
-    /// check if flush is due and perform it if needed
-    /// call this periodically from daemon main loop
+    /// flush to disk if the last change is at least `flush_delay` old
+    /// call this periodically from the daemon
     pub fn maybe_flush(&self) -> Result<()> {
-        let should_flush = {
-            let last_mod = self.last_modification.lock().unwrap();
-            if let Some(instant) = *last_mod {
-                instant.elapsed() >= self.flush_delay
-            } else {
-                false
+        // clear the marker before flushing: a change that lands during the
+        // flush sets it again and gets its own flush later, instead of being
+        // wiped by a reset after the write
+        let due = {
+            let mut last_mod = self
+                .last_modification
+                .lock()
+                .map_err(|e| anyhow!("lock error: {}", e))?;
+            match *last_mod {
+                Some(instant) if instant.elapsed() >= self.flush_delay => {
+                    *last_mod = None;
+                    true
+                }
+                _ => false,
             }
         };
 
-        if should_flush {
+        if due {
             self.flush()?;
-            let mut last_mod = self.last_modification.lock().unwrap();
-            *last_mod = None;
         }
 
         Ok(())
@@ -312,6 +303,18 @@ impl HistoryManager {
             .lock()
             .map_err(|e| anyhow!("lock error: {}", e))?;
         history.save()
+    }
+}
+
+#[cfg(test)]
+impl HistoryManager {
+    /// manager backed by an explicit file (tests must not touch ~/.cwm)
+    fn with_path(limit: usize, flush_delay_ms: u64, path: PathBuf) -> Self {
+        Self {
+            history: Arc::new(Mutex::new(History::new(limit, path))),
+            flush_delay: Duration::from_millis(flush_delay_ms),
+            last_modification: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
@@ -464,5 +467,46 @@ mod tests {
 
         assert_eq!(parsed.undo.len(), 2);
         assert_eq!(parsed.redo.len(), 1);
+    }
+
+    #[test]
+    fn test_manager_maybe_flush_waits_for_delay() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let manager = HistoryManager::with_path(50, 50, path.clone());
+
+        // nothing pending: no file written
+        manager.maybe_flush().unwrap();
+        assert!(!path.exists());
+
+        manager.push_undo(create_test_entry("resize")).unwrap();
+
+        // change is newer than the delay: not flushed yet
+        manager.maybe_flush().unwrap();
+        assert!(!path.exists());
+
+        std::thread::sleep(Duration::from_millis(80));
+        manager.maybe_flush().unwrap();
+        assert!(path.exists());
+
+        let parsed: HistoryData =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.undo.len(), 1);
+    }
+
+    #[test]
+    fn test_manager_maybe_flush_only_once_per_change() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let manager = HistoryManager::with_path(50, 0, path.clone());
+
+        manager.push_undo(create_test_entry("resize")).unwrap();
+        manager.maybe_flush().unwrap();
+        assert!(path.exists());
+
+        // no new changes: a second call must not rewrite the file
+        fs::remove_file(&path).unwrap();
+        manager.maybe_flush().unwrap();
+        assert!(!path.exists());
     }
 }

@@ -8,6 +8,7 @@ mod launchd;
 use anyhow::{anyhow, Result};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -80,12 +81,22 @@ fn setup_logging(log_path: Option<String>) -> Result<()> {
 }
 
 /// Start the daemon in the foreground (blocking)
-pub fn start_foreground(log_path: Option<String>) -> Result<()> {
+///
+/// `config_path` overrides the config location (from `--config`); when `None`
+/// the usual `CWM_CONFIG` / `~/.cwm/config.json` lookup applies
+pub fn start_foreground(log_path: Option<String>, config_path: Option<PathBuf>) -> Result<()> {
+    setup_logging(log_path)?;
+
     if is_daemon_running() {
+        // under launchd, a second instance (e.g. the user started one manually
+        // before login items ran) is not an error: exit cleanly so launchd's
+        // KeepAlive{SuccessfulExit=false} doesn't keep respawning us
+        if launched_by_launchd() {
+            log("Daemon is already running, exiting");
+            return Ok(());
+        }
         return Err(anyhow!("Daemon is already running"));
     }
-
-    setup_logging(log_path)?;
 
     // write PID file
     write_pid_file()?;
@@ -93,10 +104,110 @@ pub fn start_foreground(log_path: Option<String>) -> Result<()> {
     // set up signal handler for graceful shutdown
     setup_signal_handlers()?;
 
+    let result = run_daemon(config_path.as_deref());
+
+    if let Err(ref e) = result {
+        log_err(&format!("Daemon failed: {:#}", e));
+    }
+
+    // cleanup runs on every exit path so a failed start doesn't leave a stale
+    // pid file or socket behind
+    display_watcher::stop_watching();
+    app_watcher::stop_watching();
+    stop_socket_listener();
+    let _ = remove_socket_file();
+    let _ = remove_pid_file();
+
+    // flush history to disk before exit
+    if let Ok(guard) = HISTORY_MANAGER.lock() {
+        if let Some(ref manager) = *guard {
+            if let Err(e) = manager.flush() {
+                log_err(&format!("Failed to flush history: {}", e));
+            } else {
+                log("History flushed to disk");
+            }
+        }
+    }
+
+    log("Daemon stopped.");
+
+    result
+}
+
+/// true when this process was started by our launchd agent
+fn launched_by_launchd() -> bool {
+    std::env::var("XPC_SERVICE_NAME")
+        .map(|v| v == launchd::LAUNCHD_LABEL)
+        .unwrap_or(false)
+}
+
+/// block until the process has Accessibility permission
+///
+/// at login the daemon may start before permission is granted (or after a
+/// rebuild/update invalidated the previous grant). instead of exiting, log
+/// what is missing, show the system prompt once, and poll until granted.
+/// returns false if a stop signal arrived while waiting
+fn wait_for_accessibility() -> bool {
+    use crate::window::accessibility;
+
+    if accessibility::is_trusted() {
+        return true;
+    }
+
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "cwm".to_string());
+    log_err(&format!(
+        "Accessibility permission is not granted for {}. Grant it in System Settings > \
+         Privacy & Security > Accessibility; the daemon will continue once it is granted.",
+        exe
+    ));
+
+    // show the system dialog once
+    let _ = accessibility::check_and_prompt();
+
+    while !DAEMON_SHOULD_STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(PERMISSION_POLL_INTERVAL);
+        if accessibility::is_trusted() {
+            log("Accessibility permission granted");
+            return true;
+        }
+    }
+
+    false
+}
+
+/// how often the background thread checks whether history needs flushing;
+/// the actual debounce is `settings.history.flush_delay_ms`
+const HISTORY_FLUSH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// persist history once changes have settled, so a crash doesn't lose it
+/// (the final flush on shutdown happens in start_foreground)
+fn start_history_flusher() {
+    std::thread::spawn(|| {
+        while !DAEMON_SHOULD_STOP.load(Ordering::SeqCst) {
+            std::thread::sleep(HISTORY_FLUSH_POLL_INTERVAL);
+            if let Ok(guard) = HISTORY_MANAGER.lock() {
+                if let Some(ref manager) = *guard {
+                    if let Err(e) = manager.maybe_flush() {
+                        log_err(&format!("Failed to flush history: {}", e));
+                    }
+                }
+            }
+        }
+    });
+}
+
+const PERMISSION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn run_daemon(config_path: Option<&Path>) -> Result<()> {
     log("cwm daemon starting...");
 
     // load config
-    let config = config::load()?;
+    let config = config::load_with_override(config_path)?;
+    if let Ok(path) = config::get_config_path_with_override(config_path) {
+        log(&format!("Using config: {}", path.display()));
+    }
 
     // initialize history manager if enabled
     if config.settings.history.enabled {
@@ -108,6 +219,7 @@ pub fn start_foreground(log_path: Option<String>) -> Result<()> {
                 if let Ok(mut guard) = HISTORY_MANAGER.lock() {
                     *guard = Some(manager);
                 }
+                start_history_flusher();
                 log("History manager initialized");
             }
             Err(e) => {
@@ -141,6 +253,10 @@ pub fn start_foreground(log_path: Option<String>) -> Result<()> {
         for (hotkey, action) in &shortcuts {
             log(&format!("  {} -> {}", hotkey, action));
         }
+    }
+
+    if !wait_for_accessibility() {
+        return Ok(());
     }
 
     // start display watcher for connect/disconnect events
@@ -226,32 +342,14 @@ pub fn start_foreground(log_path: Option<String>) -> Result<()> {
         }
     })?;
 
-    // cleanup
-    display_watcher::stop_watching();
-    app_watcher::stop_watching();
     stop_socket_listener();
     let _ = socket_handle.join();
-    remove_socket_file()?;
-    remove_pid_file()?;
-
-    // flush history to disk before exit
-    if let Ok(guard) = HISTORY_MANAGER.lock() {
-        if let Some(ref manager) = *guard {
-            if let Err(e) = manager.flush() {
-                log_err(&format!("Failed to flush history: {}", e));
-            } else {
-                log("History flushed to disk");
-            }
-        }
-    }
-
-    log("Daemon stopped.");
 
     Ok(())
 }
 
 /// Start the daemon in the background (daemonized)
-pub fn start(log_path: Option<String>) -> Result<()> {
+pub fn start(log_path: Option<String>, config_path: Option<PathBuf>) -> Result<()> {
     use std::process::Command;
 
     if is_daemon_running() {
@@ -261,6 +359,11 @@ pub fn start(log_path: Option<String>) -> Result<()> {
     let exe = std::env::current_exe()?;
 
     let mut cmd = Command::new(&exe);
+    if let Some(ref path) = config_path {
+        // absolute so the child resolves it regardless of its working directory
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        cmd.arg("--config").arg(path);
+    }
     cmd.arg("daemon").arg("run-foreground");
 
     if let Some(ref path) = log_path {

@@ -3,7 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-const LAUNCHD_LABEL: &str = "com.cwm.daemon";
+pub(crate) const LAUNCHD_LABEL: &str = "com.cwm.daemon";
+
+/// seconds launchd waits before restarting the daemon after a failed exit
+const THROTTLE_INTERVAL_SECS: u32 = 30;
 
 fn get_plist_path() -> Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("Could not determine home directory"))?;
@@ -13,43 +16,85 @@ fn get_plist_path() -> Result<PathBuf> {
         .join(format!("{}.plist", LAUNCHD_LABEL)))
 }
 
-fn generate_plist(bin_path: &str, log_path: Option<&str>) -> String {
-    let mut args = format!(
-        r#"    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-        <string>daemon</string>
-        <string>run-foreground</string>"#,
-        bin_path
-    );
+/// default file that receives the daemon's stdout/stderr when run by launchd
+pub fn default_log_path() -> Result<PathBuf> {
+    Ok(crate::config::ensure_cwm_dir()?.join("daemon.log"))
+}
 
-    if let Some(log) = log_path {
-        args.push_str(&format!(
-            r#"
-        <string>--log</string>
-        <string>{}</string>"#,
-            log
-        ));
+/// escape a value for use inside a plist <string> element
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// options baked into the launchd plist
+struct PlistOptions<'a> {
+    bin_path: &'a str,
+    /// passed to the daemon as `--log`
+    log_path: Option<&'a str>,
+    /// passed to cwm as `--config`
+    config_path: Option<&'a str>,
+    /// where launchd writes stdout/stderr (catches errors that happen before
+    /// the daemon's own logging is set up)
+    output_path: &'a str,
+}
+
+fn generate_plist(opts: &PlistOptions) -> String {
+    let mut program_args = vec![opts.bin_path];
+    if let Some(config) = opts.config_path {
+        program_args.extend(["--config", config]);
+    }
+    program_args.extend(["daemon", "run-foreground"]);
+    if let Some(log) = opts.log_path {
+        program_args.extend(["--log", log]);
     }
 
-    args.push_str("\n    </array>");
+    let args = program_args
+        .iter()
+        .map(|a| format!("        <string>{}</string>", xml_escape(a)))
+        .collect::<Vec<_>>()
+        .join("\n");
 
+    let output = xml_escape(opts.output_path);
+
+    // KeepAlive{SuccessfulExit=false}: restart after a crash or failed start
+    // (throttled), but not after a clean `cwm daemon stop`
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>{}</string>
-{}
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+{args}
+    </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <false/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>{throttle}</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>{output}</string>
+    <key>StandardErrorPath</key>
+    <string>{output}</string>
 </dict>
 </plist>
 "#,
-        LAUNCHD_LABEL, args
+        label = LAUNCHD_LABEL,
+        args = args,
+        throttle = THROTTLE_INTERVAL_SECS,
+        output = output,
     )
 }
 
@@ -91,7 +136,11 @@ fn launchctl_unload(plist_path: &PathBuf) -> Result<()> {
 }
 
 /// Install the daemon to run on login via launchd
-pub fn install(bin_path: Option<String>, log_path: Option<String>) -> Result<()> {
+pub fn install(
+    bin_path: Option<String>,
+    log_path: Option<String>,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
     let plist_path = get_plist_path()?;
 
     // resolve binary path
@@ -105,9 +154,28 @@ pub fn install(bin_path: Option<String>, log_path: Option<String>) -> Result<()>
         return Err(anyhow!("Binary not found: {}", bin.display()));
     }
 
+    // launchd needs absolute paths
+    let bin = fs::canonicalize(&bin).unwrap_or(bin);
     let bin_str = bin
         .to_str()
         .ok_or_else(|| anyhow!("Binary path contains invalid UTF-8"))?;
+
+    let config_path = config_path.map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let config_str = config_path
+        .as_ref()
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| anyhow!("Config path contains invalid UTF-8"))
+        })
+        .transpose()?;
+
+    let output_path = match log_path {
+        Some(ref log) => PathBuf::from(log),
+        None => default_log_path()?,
+    };
+    let output_str = output_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Log path contains invalid UTF-8"))?;
 
     // unload existing if loaded
     if is_loaded() {
@@ -121,7 +189,12 @@ pub fn install(bin_path: Option<String>, log_path: Option<String>) -> Result<()>
     }
 
     // generate and write plist
-    let plist_content = generate_plist(bin_str, log_path.as_deref());
+    let plist_content = generate_plist(&PlistOptions {
+        bin_path: bin_str,
+        log_path: log_path.as_deref(),
+        config_path: config_str,
+        output_path: output_str,
+    });
     fs::write(&plist_path, &plist_content)
         .with_context(|| format!("Failed to write plist to {}", plist_path.display()))?;
 
@@ -132,13 +205,35 @@ pub fn install(bin_path: Option<String>, log_path: Option<String>) -> Result<()>
 
     println!("Daemon installed and loaded");
     println!("  Binary: {}", bin.display());
-    if let Some(log) = log_path {
-        println!("  Log: {}", log);
+    if let Some(config) = config_str {
+        println!("  Config: {}", config);
     }
+    println!("  Log: {}", output_path.display());
     println!("\nThe daemon will start automatically on login");
     println!("Use 'cwm daemon status' to check if it's running");
+    println!(
+        "\nThe daemon needs Accessibility permission for this exact binary:\n  \
+         System Settings > Privacy & Security > Accessibility > add {}\n\
+         Until it is granted the daemon waits (see the log above).",
+        bin.display()
+    );
+
+    if is_build_artifact(&bin) {
+        println!(
+            "\nWarning: {} is a cargo build output. macOS ties the permission to the exact\n\
+             binary, so every rebuild revokes it and the daemon will stop working.\n\
+             Install a stable copy with 'cwm install' and run 'cwm daemon install' from it.",
+            bin.display()
+        );
+    }
 
     Ok(())
+}
+
+/// true if the binary lives in a cargo target directory
+fn is_build_artifact(bin: &std::path::Path) -> bool {
+    let s = bin.to_string_lossy();
+    s.contains("/target/debug/") || s.contains("/target/release/")
 }
 
 /// Uninstall the daemon from login items
@@ -170,85 +265,140 @@ pub fn uninstall() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn opts<'a>(
+        bin: &'a str,
+        log: Option<&'a str>,
+        config: Option<&'a str>,
+        output: &'a str,
+    ) -> PlistOptions<'a> {
+        PlistOptions {
+            bin_path: bin,
+            log_path: log,
+            config_path: config,
+            output_path: output,
+        }
+    }
+
+    fn basic() -> String {
+        generate_plist(&opts("/usr/local/bin/cwm", None, None, "/tmp/out.log"))
+    }
+
+    /// text following `key` up to the next <key> (or end)
+    fn value_after<'a>(plist: &'a str, key: &str) -> &'a str {
+        let tag = format!("<key>{}</key>", key);
+        let start = plist.find(&tag).unwrap() + tag.len();
+        let rest = &plist[start..];
+        match rest.find("<key>") {
+            Some(end) => &rest[..end],
+            None => rest,
+        }
+    }
+
     #[test]
     fn test_generate_plist_basic() {
-        let plist = generate_plist("/usr/local/bin/cwm", None);
+        let plist = basic();
 
-        // should contain XML declaration
-        assert!(plist.contains("<?xml version=\"1.0\""));
-        // should contain plist DOCTYPE
+        assert!(plist.starts_with("<?xml version=\"1.0\""));
         assert!(plist.contains("<!DOCTYPE plist"));
-        // should contain the label
-        assert!(plist.contains(LAUNCHD_LABEL));
-        // should contain the binary path
-        assert!(plist.contains("/usr/local/bin/cwm"));
-        // should contain daemon and run-foreground arguments
-        assert!(plist.contains("<string>daemon</string>"));
-        assert!(plist.contains("<string>run-foreground</string>"));
-        // should have RunAtLoad true
-        assert!(plist.contains("<key>RunAtLoad</key>"));
-        assert!(plist.contains("<true/>"));
-        // should have KeepAlive false
-        assert!(plist.contains("<key>KeepAlive</key>"));
-        assert!(plist.contains("<false/>"));
-    }
-
-    #[test]
-    fn test_generate_plist_with_log_path() {
-        let plist = generate_plist("/usr/local/bin/cwm", Some("/var/log/cwm.log"));
-
-        // should contain the log arguments
-        assert!(plist.contains("<string>--log</string>"));
-        assert!(plist.contains("<string>/var/log/cwm.log</string>"));
-    }
-
-    #[test]
-    fn test_generate_plist_without_log_path() {
-        let plist = generate_plist("/usr/local/bin/cwm", None);
-
-        // should NOT contain log arguments
-        assert!(!plist.contains("--log"));
-    }
-
-    #[test]
-    fn test_generate_plist_valid_xml_structure() {
-        let plist = generate_plist("/usr/local/bin/cwm", Some("/tmp/cwm.log"));
-
-        // check basic XML structure
-        assert!(plist.starts_with("<?xml"));
         assert!(plist.contains("<plist version=\"1.0\">"));
         assert!(plist.contains("</plist>"));
-        assert!(plist.contains("<dict>"));
-        assert!(plist.contains("</dict>"));
-        assert!(plist.contains("<array>"));
-        assert!(plist.contains("</array>"));
+        assert!(plist.contains("<key>Label</key>"));
+        assert!(plist.contains(&format!("<string>{}</string>", LAUNCHD_LABEL)));
+        assert!(plist.contains("<string>/usr/local/bin/cwm</string>"));
+        assert!(plist.contains("<string>daemon</string>"));
+        assert!(plist.contains("<string>run-foreground</string>"));
     }
 
     #[test]
-    fn test_generate_plist_contains_label() {
-        let plist = generate_plist("/path/to/cwm", None);
+    fn test_generate_plist_run_at_load() {
+        assert!(value_after(&basic(), "RunAtLoad").contains("<true/>"));
+    }
 
-        // should contain the Label key and value
-        assert!(plist.contains("<key>Label</key>"));
-        assert!(plist.contains(&format!("<string>{}</string>", LAUNCHD_LABEL)));
+    #[test]
+    fn test_generate_plist_keep_alive_restarts_only_on_failure() {
+        let plist = basic();
+        // KeepAlive must be a dict, not a bare boolean
+        let keep_alive = value_after(&plist, "KeepAlive");
+        assert!(keep_alive.trim_start().starts_with("<dict>"));
+        assert!(value_after(&plist, "SuccessfulExit").contains("<false/>"));
+        assert!(value_after(&plist, "ThrottleInterval")
+            .contains(&format!("<integer>{}</integer>", THROTTLE_INTERVAL_SECS)));
+    }
+
+    #[test]
+    fn test_generate_plist_redirects_output() {
+        let plist = basic();
+        assert!(value_after(&plist, "StandardOutPath").contains("<string>/tmp/out.log</string>"));
+        assert!(value_after(&plist, "StandardErrorPath").contains("<string>/tmp/out.log</string>"));
+    }
+
+    #[test]
+    fn test_generate_plist_without_log_or_config() {
+        let plist = basic();
+        assert!(!plist.contains("--log"));
+        assert!(!plist.contains("--config"));
     }
 
     #[test]
     fn test_generate_plist_program_arguments_order() {
-        let plist = generate_plist("/usr/local/bin/cwm", Some("/tmp/log.txt"));
+        let plist = generate_plist(&opts(
+            "/usr/local/bin/cwm",
+            Some("/tmp/log.txt"),
+            Some("/Users/me/cwm.json"),
+            "/tmp/out.log",
+        ));
+        let args = value_after(&plist, "ProgramArguments");
 
-        // verify the order of arguments in ProgramArguments
-        let binary_pos = plist.find("/usr/local/bin/cwm").unwrap();
-        let daemon_pos = plist.find("<string>daemon</string>").unwrap();
-        let foreground_pos = plist.find("<string>run-foreground</string>").unwrap();
-        let log_flag_pos = plist.find("<string>--log</string>").unwrap();
-        let log_path_pos = plist.find("<string>/tmp/log.txt</string>").unwrap();
+        let order = [
+            "<string>/usr/local/bin/cwm</string>",
+            "<string>--config</string>",
+            "<string>/Users/me/cwm.json</string>",
+            "<string>daemon</string>",
+            "<string>run-foreground</string>",
+            "<string>--log</string>",
+            "<string>/tmp/log.txt</string>",
+        ];
+        let positions: Vec<usize> = order.iter().map(|s| args.find(s).unwrap()).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{}", args);
+    }
 
-        // binary should come first, then daemon, then run-foreground, then --log, then log path
-        assert!(binary_pos < daemon_pos);
-        assert!(daemon_pos < foreground_pos);
-        assert!(foreground_pos < log_flag_pos);
-        assert!(log_flag_pos < log_path_pos);
+    #[test]
+    fn test_generate_plist_paths_with_spaces() {
+        let plist = generate_plist(&opts(
+            "/Users/test user/bin/cwm",
+            Some("/Users/test/Library/Logs/cwm log.txt"),
+            None,
+            "/tmp/out.log",
+        ));
+        assert!(plist.contains("<string>/Users/test user/bin/cwm</string>"));
+        assert!(plist.contains("<string>/Users/test/Library/Logs/cwm log.txt</string>"));
+    }
+
+    #[test]
+    fn test_generate_plist_escapes_xml() {
+        let plist = generate_plist(&opts("/Users/a&b/<cwm>", None, None, "/tmp/a&b.log"));
+        assert!(plist.contains("<string>/Users/a&amp;b/&lt;cwm&gt;</string>"));
+        assert!(plist.contains("<string>/tmp/a&amp;b.log</string>"));
+        assert!(!plist.contains("a&b"));
+    }
+
+    #[test]
+    fn test_xml_escape() {
+        assert_eq!(xml_escape("plain"), "plain");
+        assert_eq!(xml_escape(r#"<a&'">"#), "&lt;a&amp;&apos;&quot;&gt;");
+    }
+
+    #[test]
+    fn test_is_build_artifact() {
+        assert!(is_build_artifact(std::path::Path::new(
+            "/Users/me/proj/target/debug/cwm"
+        )));
+        assert!(is_build_artifact(std::path::Path::new(
+            "/Users/me/proj/target/release/cwm"
+        )));
+        assert!(!is_build_artifact(std::path::Path::new(
+            "/Users/me/.local/bin/cwm"
+        )));
     }
 
     #[test]
@@ -257,79 +407,10 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_plist_special_characters_in_path() {
-        let plist = generate_plist("/Users/test user/bin/cwm", None);
-
-        // should contain the path with space
-        assert!(plist.contains("/Users/test user/bin/cwm"));
-    }
-
-    #[test]
-    fn test_generate_plist_log_path_with_spaces() {
-        let plist = generate_plist(
-            "/usr/local/bin/cwm",
-            Some("/Users/test/Library/Logs/cwm log.txt"),
-        );
-
-        assert!(plist.contains("/Users/test/Library/Logs/cwm log.txt"));
-    }
-
-    #[test]
-    fn test_generate_plist_absolute_paths() {
-        let plist = generate_plist("/absolute/path/to/cwm", Some("/var/log/cwm.log"));
-
-        assert!(plist.contains("/absolute/path/to/cwm"));
-        assert!(plist.contains("/var/log/cwm.log"));
-    }
-
-    #[test]
-    fn test_generate_plist_no_keep_alive() {
-        let plist = generate_plist("/usr/local/bin/cwm", None);
-
-        // KeepAlive should be false - daemon manages its own lifecycle
-        assert!(plist.contains("<key>KeepAlive</key>"));
-        assert!(plist.contains("<false/>"));
-        // should NOT have KeepAlive true
-        let keep_alive_pos = plist.find("<key>KeepAlive</key>").unwrap();
-        let after_keep_alive = &plist[keep_alive_pos..];
-        assert!(after_keep_alive.contains("<false/>"));
-    }
-
-    #[test]
-    fn test_generate_plist_run_at_load() {
-        let plist = generate_plist("/usr/local/bin/cwm", None);
-
-        // RunAtLoad should be true
-        assert!(plist.contains("<key>RunAtLoad</key>"));
-        let run_at_load_pos = plist.find("<key>RunAtLoad</key>").unwrap();
-        let after_run_at_load = &plist[run_at_load_pos..];
-        assert!(after_run_at_load.contains("<true/>"));
-    }
-
-    #[test]
     fn test_get_plist_path() {
         let path = get_plist_path().unwrap();
         let path_str = path.to_string_lossy();
-
-        // should be in LaunchAgents
         assert!(path_str.contains("LaunchAgents"));
-        // should have the correct filename
         assert!(path_str.ends_with("com.cwm.daemon.plist"));
-    }
-
-    #[test]
-    fn test_generate_plist_daemon_argument() {
-        let plist = generate_plist("/usr/local/bin/cwm", None);
-
-        // should have daemon as first argument
-        assert!(plist.contains("<string>daemon</string>"));
-    }
-
-    #[test]
-    fn test_generate_plist_run_foreground_argument() {
-        let plist = generate_plist("/usr/local/bin/cwm", None);
-
-        // should have run-foreground as second argument
-        assert!(plist.contains("<string>run-foreground</string>"));
     }
 }

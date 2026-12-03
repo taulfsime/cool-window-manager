@@ -45,14 +45,14 @@ pub fn execute_start(
 
     if foreground {
         // this blocks, so we won't return a result
-        crate::daemon::start_foreground(log).map_err(ActionError::from)?;
+        crate::daemon::start_foreground(log, ctx.config_path.clone()).map_err(ActionError::from)?;
         // unreachable in normal operation
         Ok(ActionResult::simple(
             "daemon_start",
             serde_json::json!({"status": "stopped"}),
         ))
     } else {
-        crate::daemon::start(log).map_err(ActionError::from)?;
+        crate::daemon::start(log, ctx.config_path.clone()).map_err(ActionError::from)?;
         Ok(ActionResult::simple(
             "daemon_start",
             serde_json::json!({"status": "started", "background": true}),
@@ -87,7 +87,7 @@ pub fn execute_install(
         ));
     }
 
-    crate::daemon::install(bin, log).map_err(ActionError::from)?;
+    crate::daemon::install(bin, log, ctx.config_path.clone()).map_err(ActionError::from)?;
     Ok(ActionResult::simple(
         "daemon_install",
         serde_json::json!({"status": "installed"}),
